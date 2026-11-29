@@ -7,6 +7,7 @@ name = "glad2-fortran"
 dynamic = ["version"]
 description = "Fortran GL generator extension for glad2."
 readme = "README.md"
+requires-python = ">=3.9"
 license = {file = "LICENSE"}
 authors = [ {name = "Gaétan Jalin"} ]
 maintainers = [ {name = "Gaétan Jalin"} ]
@@ -21,10 +22,12 @@ classifiers = [
     'Natural Language :: English',
     'Operating System :: OS Independent',
     'Programming Language :: Python :: 3',
-    'Programming Language :: Python :: 3.8',
     'Programming Language :: Python :: 3.9',
     'Programming Language :: Python :: 3.10',
     'Programming Language :: Python :: 3.11',
+    'Programming Language :: Python :: 3.12',
+    'Programming Language :: Python :: 3.13',
+    'Programming Language :: Python :: 3.14',
     'Topic :: Games/Entertainment',
     'Topic :: Multimedia :: Graphics',
     'Topic :: Multimedia :: Graphics :: 3D Rendering',

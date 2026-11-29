@@ -337,6 +337,15 @@ function(glad_add_library TARGET)
             $<BUILD_INTERFACE:${GLAD_DIR}/mod>
         )
 
+        # glad/types.h checks __APPLE__ for GLhandleARB, but Fortran
+        # preprocessors usually don't define it
+        if(APPLE)
+            target_compile_definitions("${TARGET}"
+                PUBLIC
+                $<$<COMPILE_LANGUAGE:Fortran>:__APPLE__>
+            )
+        endif()
+
         target_sources("${TARGET}" PRIVATE ${GLAD_FILES})
     else()
         add_library("${TARGET}" ${GLAD_ADD_LIBRARY_ARGS} ${GLAD_FILES})

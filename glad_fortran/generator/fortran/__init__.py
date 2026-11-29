@@ -1,37 +1,15 @@
-from collections import defaultdict
 import re
-import jinja2
 
 import glad
 from glad.config import Config, ConfigOption
 from glad.generator import JinjaGenerator
 from glad.generator.util import (
-    strip_specification_prefix,
     collect_alias_information,
     find_extensions_with_aliases,
     jinja2_contextfilter
 )
 from glad.parse import ParsedType, EnumType
 from glad.sink import LoggingSink
-
-_F_TO_C_TYPE = {
-    'char': 'c_char',
-    'uchar': 'c_char',
-    'float': 'c_float',
-    'double': 'c_double',
-    'int': 'c_int',
-    'long': 'c_long',
-    'int8_t': 'c_int8_t',
-    'uint8_t': 'c_int8_t',
-    'int16_t': 'c_int16_t',
-    'uint16_t': 'c_int16_t',
-    'int32_t': 'c_int32_t',
-    'uint32_t': 'c_int32_t',
-    'int64_t': 'c_int64_t',
-    'uint64_t': 'c_int64_t',
-    'size_t': 'c_size_t',
-    'ull': 'c_int64_t',
-}
 
 _GL_INT_TYPES = [
     'GLbyte', 'GLubyte',
@@ -65,19 +43,7 @@ _GL_TYPEDEF_FUNPTR = [
     'GLVULKANPROCNV'
 ]
 
-_GL_TYPE_SUFFIXES = [
-    'ui64v', 'ui64',
-    'ubv', 'usv', 'uiv',
-    'bv', 'sv', 'iv', 'fv', 'dv',
-    'ub', 'us', 'ui',
-    'v', 'b', 's', 'i', 'f', 'd'
-]
-
-_GL_VENDOR_SUFFIXES = [
-    'NV', 'AMD', 'APPLE', 'ARB', 'ATI', 'EXT', 'INTEL', 'KHR', 'MESA', 'OES', 'SUN'
-]
-
-# Parameters (const void*) that are represent offsets into a buffer.
+# Parameters (const void*) that represent offsets into a buffer.
 # They are matched by name and type, see is_offset_param.
 _GL_OFFSET_PARAM_NAMES = [
     'pointer', 'indices', 'indirect'
@@ -94,6 +60,23 @@ _GL_OFFSET_PARAM_EXCLUDED = [
 # command -> parameter names
 _GL_INPUT_STRING_PARAMS = {
     'glGetPerfQueryIdByNameINTEL': ['queryName'],
+}
+
+# Pointer parameters (void*) that are opaque handles or values rather than
+# pointers to data. They are passed as type(c_ptr) as is.
+# command -> parameter names
+_GL_HANDLE_PARAMS = {
+    'glObjectPtrLabel': ['ptr'],
+    'glGetObjectPtrLabel': ['ptr'],
+    'glDebugMessageCallback': ['userParam'],
+    'glDebugMessageCallbackARB': ['userParam'],
+    'glDebugMessageCallbackAMD': ['userParam'],
+    'glImportMemoryWin32HandleEXT': ['handle'],
+    'glImportSemaphoreWin32HandleEXT': ['handle'],
+    'glVDPAUInitNV': ['vdpDevice', 'getProcAddress'],
+    'glVDPAURegisterVideoSurfaceNV': ['vdpSurface'],
+    'glVDPAURegisterOutputSurfaceNV': ['vdpSurface'],
+    'glVDPAURegisterVideoSurfaceWithPictureStructureNV': ['vdpSurface'],
 }
 
 # Variants of the generic interface for commands taking an offset:
@@ -285,6 +268,8 @@ def impl_param_type(type_, command):
         type_decl = f'character(len=*,kind={parsed_type.type})'
     elif is_char(parsed_type) and parsed_type.is_pointer == 2 and parsed_type.is_const:
         type_decl = f'character(len=*,kind={parsed_type.type})'
+    elif is_handle_ptr(parsed_type):
+        type_decl = 'type(c_ptr)'
     # TODO Compatibility, Assumed type is Fortran 2018
     elif is_void(parsed_type) and parsed_type.is_pointer == 1:
         type_decl = 'type(*)'
@@ -334,9 +319,6 @@ def is_requiring_int_var(param):
     return is_char(parsed_type) and parsed_type.is_pointer == 2
 
 def is_requiring_int_result(command):
-    ret_type = command.proto.ret
-    parsed_type = get_parsed_type(ret_type)
-
     return command.name in ('glGetString', 'glGetStringi')
 
 
@@ -376,6 +358,8 @@ def is_data_pointer_type(parsed_type):
     # Pointers to data (T*, including void*), and pointers to pointers
     # (T**, passed as arrays of type(c_ptr)), except strings.
     # They are passed to C using c_loc.
+    if is_handle_ptr(parsed_type):
+        return False
     return (parsed_type.is_pointer == 1 and
             (is_void(parsed_type) or is_int(parsed_type) or is_bool(parsed_type) or
              is_real(parsed_type) or is_GLhandleARB(parsed_type))) or \
@@ -538,51 +522,6 @@ def format_result(command):
         return 'res = ' + proc_pointer(command.name) + '(' + int_arg_list(command) + ')'
 
 
-# --- Generate generic interfaces for some GL function variants
-#def split_function_name(func):
-#    basename = func
-#    vendor_id = ''
-#    for v in _GL_VENDOR_SUFFIXES:
-#        if basename.endswith(v):
-#            vendor_id = v
-#            basename = basename[:-len(v)]
-#            break
-#
-#    type_suffix = ''
-#    for t in _GL_TYPE_SUFFIXES:
-#        # Try to avoid stipping the 'd' at the end of e.g. 'Indexed' or 'Enabled'
-#        if basename.endswith(t) and \
-#           not ((t == 'd' and basename.endswith('ed')) or \
-#                (t == 'dv' and basename.endswith('edv'))):
-#            basename = basename[:-len(t)]
-#            type_suffix = t
-#            break
-#
-#    return basename, type_suffix, vendor_id
-#
-#def group_functions(func_list):
-#    groups = defaultdict(list)
-#    for func in func_list:
-#        basename, type_suffix, vendor_id = split_function_name(func)
-#        key = basename + vendor_id
-#        groups[key].append(func)
-#    return {k: v for k,v in groups.items() if len(v) > 1}
-#
-#
-#def make_generic_interfaces(commands):
-#    names = [command.name for command in commands]
-#    groups = group_functions(names)
-#    block = ''
-#    for name,variants in groups.items():
-#        block += '\n    interface ' + name
-#        # Again we must care about line truncation
-#        for variant in variants:
-#            block += '\n        module procedure ' + variant
-#        block += '\n    end interface ' + name
-#
-#    return block
-
-
 # --- Wrap long text in comments, the standard limits all lines (including
 #     comments) to 132 characters
 def comment_wrap(text, width=100, prefix='!    '):
@@ -643,6 +582,11 @@ def is_cl_ptr(parsed_type):
     return parsed_type.type.strip() in _CL_TYPES
 
 
+def is_handle_ptr(parsed_type):
+    # Set by _mark_handle_params
+    return getattr(parsed_type, 'is_handle', False)
+
+
 def is_typedef_funptr(parsed_type):
     return parsed_type.type in _GL_TYPEDEF_FUNPTR
 
@@ -685,38 +629,6 @@ def get_parsed_type(type_):
         return ParsedType.from_string(type_)
     else:
         raise RuntimeError(f'Unknown return type: {type_}')
-
-
-
-
-#import re
-#from collections import defaultdict
-#
-## Regex for OpenGL function names
-## Captures: base (glSomething), type suffix (i, f, d, iv, fv, etc.), extension suffix (ARB, AMD...)
-#func_pattern = re.compile(r'^(gl[^(0-9]*[0-9]?[0-9]?)'  # base, e.g. glVertex3
-#                          r'([a-z]+)?'               # type suffix (i, f, iv, fv...)
-#                          r'([A-Z]{2,})?$')             # extension suffix (ARB, AMD...)
-#
-#def group_opengl_functions(func_names):
-#    groups = defaultdict(list)
-#    for name in func_names:
-#        match = func_pattern.match(name)
-#        if not match:
-#            continue
-#        base, type_suffix, ext_suffix = match.groups()
-#        type_suffix = type_suffix or ''
-#        ext_suffix = ext_suffix or ''
-#        # Normalised key = base without type or extension suffix
-#        key = base
-#        groups[key].append({
-#            "full": name,
-#            "type_suffix": type_suffix,
-#            "extension": ext_suffix
-#        })
-#    return groups
-#
-#
 
 
 class FortranConfig(Config):
@@ -776,7 +688,6 @@ class FortranGenerator(JinjaGenerator):
 
             comment_wrap=comment_wrap,
 
-#            make_generic_interfaces=make_generic_interfaces,
         )
 
         self.environment.tests.update(
@@ -821,13 +732,23 @@ class FortranGenerator(JinjaGenerator):
     def modify_feature_set(self, spec, feature_set, config):
         self._remove_empty_enums(feature_set)
         self._fix_input_strings(feature_set)
+        self._mark_handle_params(feature_set)
 
         return feature_set
 
+    def _mark_handle_params(self, feature_set):
+        # Mark the pointer parameters that are handles (see _GL_HANDLE_PARAMS)
+        # so that they are passed as type(c_ptr) instead of as data.
+        for command in feature_set.commands:
+            names = _GL_HANDLE_PARAMS.get(command.name, [])
+            for param in command.params:
+                if param.name in names:
+                    param.type.is_handle = True
+
     def _fix_input_strings(self, feature_set):
-        # Some input strings are declared as non const char* in the specification,
-        # which would make them output buffers. Mark them as const so that they
-        # are converted to null-terminated C strings.
+        # Some input strings are declared as non const char* in the specification,
+        # which would make them output buffers. Mark them as const so that they
+        # are converted to null-terminated C strings.
         for command in feature_set.commands:
             names = _GL_INPUT_STRING_PARAMS.get(command.name, [])
             for param in command.params:
