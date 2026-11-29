@@ -271,19 +271,36 @@ function(glad_add_library TARGET)
     set(GLAD_ARGS_PATH "${GLAD_DIR}/args.txt")
 
     # add make custom target
-    add_custom_command(
-        OUTPUT ${GLAD_FILES} ${GLAD_ARGS_PATH}
-        COMMAND echo Cleaning ${GLAD_DIR}
-        COMMAND ${CMAKE_COMMAND} -E remove_directory ${GLAD_DIR}
-        COMMAND ${CMAKE_COMMAND} -E make_directory   ${GLAD_DIR}
-        COMMAND echo Generating with args ${GLAD_ARGS}
-        COMMAND ${Python_EXECUTABLE} -m glad ${GLAD_ARGS}
-        COMMAND echo Writing ${GLAD_ARGS_PATH}
-        COMMAND echo ${GLAD_ARGS} > ${GLAD_ARGS_PATH}
-        WORKING_DIRECTORY $<$<BOOL:${GLAD_SOURCES_DIR}>:${GLAD_SOURCES_DIR}>
-        COMMENT "${TARGET}-generate"
-        USES_TERMINAL
-        )
+    if(GLAD_LANGUAGE STREQUAL "fortran")
+        add_custom_command(
+            OUTPUT ${GLAD_FILES} ${GLAD_ARGS_PATH}
+            COMMAND echo Cleaning ${GLAD_DIR}
+            COMMAND ${CMAKE_COMMAND} -E remove_directory ${GLAD_DIR}
+            COMMAND ${CMAKE_COMMAND} -E make_directory   ${GLAD_DIR}
+            COMMAND ${CMAKE_COMMAND} -E make_directory   ${GLAD_DIR}/mod
+            COMMAND echo Generating with args ${GLAD_ARGS}
+            COMMAND ${Python_EXECUTABLE} -m glad ${GLAD_ARGS}
+            COMMAND echo Writing ${GLAD_ARGS_PATH}
+            COMMAND echo ${GLAD_ARGS} > ${GLAD_ARGS_PATH}
+            WORKING_DIRECTORY $<$<BOOL:${GLAD_SOURCES_DIR}>:${GLAD_SOURCES_DIR}>
+            COMMENT "${TARGET}-generate"
+            USES_TERMINAL
+            )
+    else()
+        add_custom_command(
+            OUTPUT ${GLAD_FILES} ${GLAD_ARGS_PATH}
+            COMMAND echo Cleaning ${GLAD_DIR}
+            COMMAND ${CMAKE_COMMAND} -E remove_directory ${GLAD_DIR}
+            COMMAND ${CMAKE_COMMAND} -E make_directory   ${GLAD_DIR}
+            COMMAND echo Generating with args ${GLAD_ARGS}
+            COMMAND ${Python_EXECUTABLE} -m glad ${GLAD_ARGS}
+            COMMAND echo Writing ${GLAD_ARGS_PATH}
+            COMMAND echo ${GLAD_ARGS} > ${GLAD_ARGS_PATH}
+            WORKING_DIRECTORY $<$<BOOL:${GLAD_SOURCES_DIR}>:${GLAD_SOURCES_DIR}>
+            COMMENT "${TARGET}-generate"
+            USES_TERMINAL
+            )
+    endif()
 
     set(GLAD_ADD_LIBRARY_ARGS "")
     if(GG_SHARED)
@@ -301,28 +318,26 @@ function(glad_add_library TARGET)
     endif()
 
     if(GLAD_LANGUAGE STREQUAL "fortran")
-        # Must hard code INTERFACE for modules to work
-        add_library("${TARGET}" INTERFACE)
 
-        target_sources("${TARGET}" INTERFACE ${GLAD_FILES})
+        add_library("${TARGET}" ${GLAD_ADD_LIBRARY_ARGS})
+
+        set_target_properties("${TARGET}"
+            PROPERTIES
+            Fortran_MODULE_DIRECTORY ${GLAD_DIR}/mod
+            Fortran_PREPROCESS ON
+        )
+
+        target_include_directories("${TARGET}"
+            PUBLIC
+            "${GLAD_DIR}/include"
+        )
 
         target_include_directories("${TARGET}"
             INTERFACE
-                "${GLAD_DIR}/include"
-            )
+            $<BUILD_INTERFACE:${GLAD_DIR}/mod>
+        )
 
-        target_link_libraries("${TARGET}"
-            INTERFACE
-                ${CMAKE_DL_LIBS}
-            )
-
-        if(GG_SHARED)
-            target_compile_definitions("${TARGET}" INTERFACE GLAD_API_CALL_EXPORT)
-            set_target_properties("${TARGET}"
-                PROPERTIES
-                DEFINE_SYMBOL "GLAD_API_CALL_EXPORT_BUILD"
-                )
-        endif()
+        target_sources("${TARGET}" PRIVATE ${GLAD_FILES})
     else()
         add_library("${TARGET}" ${GLAD_ADD_LIBRARY_ARGS} ${GLAD_FILES})
 

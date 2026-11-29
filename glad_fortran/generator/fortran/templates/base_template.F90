@@ -258,6 +258,9 @@ module gl
             {% endfor %}
             {% if command is returning %}
             {{ command|impl_return_type }} :: res
+            {% if command is requiring_int_result %}
+            {{ command|interface_return_type}} :: int_res
+            {% endif %}
             {% endif %}
 
             {% for param in command.params %}
@@ -275,6 +278,9 @@ module gl
             {% endif %}
             {% endfor %}
             {% if command is returning %}
+            {% if command is requiring_int_result %}
+            int_res = {{ command.name|proc_pointer }}({{ command|int_arg_list }})
+            {% endif %}
             {{ command|format_result }}
             {% else %}
             call {{ command.name|proc_pointer }}({{ command|int_arg_list }})
@@ -315,7 +321,7 @@ module gl
         {% endfor %}
 
         ! Convert a C string (char*) to a Fortran character string
-        ! A null pointer gives an empty string
+        ! The string is copied, a null pointer gives an empty string
         subroutine c_f_str(cptr, fstr)
             implicit none
             type(c_ptr), intent(in) :: cptr
