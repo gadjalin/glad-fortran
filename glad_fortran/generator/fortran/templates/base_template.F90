@@ -18,7 +18,7 @@
 {% endfor %}
 !
 ! Commandline:
-!    {{ gen_info.commandline }}
+!    {{ gen_info.commandline|comment_wrap }}
 !
 ! Online:
 !    {{ gen_info.online }}
@@ -27,9 +27,11 @@
 
 ! --- Notes for mapping certain fortran variables to gl routines ---
 !
-! Functions taking arrays usually take the size of the array as an int.
-! Arrays are thus passed by giving their size, and then the first element of the array (x(1))
-! Arrays given to GL must thus be continuous in memory
+! Pointer arguments to data are assumed-rank: scalars, array elements (x(1))
+! and whole arrays of any rank (x) can be passed, they all give the address of
+! the first element. Non-contiguous arrays (e.g. x(1:n:2)) are copied into a
+! temporary that only lives for the duration of the call, so they must not be
+! used with functions where GL keeps the pointer.
 
 module gl
     use, intrinsic :: iso_c_binding
@@ -158,8 +160,24 @@ module gl
     ! -------------
 
     {% for command in feature_set.commands %}
-    procedure({{ command.name|interface_proc_name }}), pointer, private :: &
-        {{ command.name|proc_pointer }}
+    procedure({{ command.name|interface_proc_name }}), pointer :: &
+        {{ command.name|proc_pointer }} => null()
+    {% endfor %}
+
+    ! -------------
+    ! Generic interfaces
+    ! -------------
+
+    {% for command in feature_set.commands %}
+    {% if command is offset_command %}
+    interface {{ command.name|impl_proc_name }}
+        module procedure &
+            {{ command|generic_procedure_list }}
+    end interface {{ command.name|impl_proc_name }}
+    private :: &
+            {{ command|generic_procedure_list }}
+
+    {% endif %}
     {% endfor %}
 
     ! -------------
@@ -216,17 +234,19 @@ module gl
 
     end interface c_strlen
 
-    contains
-
-        {% for command in feature_set.commands %}
+{% macro wrapper(command, proc_name, variant=None) %}
         {% if command is returning %}
-        function {{ command.name|impl_proc_name }}({{ command|input_arg_list }}) result(res)
+        function {{ proc_name }}({{ command|input_arg_list }}) result(res)
         {% else %}
-        subroutine {{ command.name|impl_proc_name }}({{ command|input_arg_list }})
+        subroutine {{ proc_name }}({{ command|input_arg_list }})
         {% endif %}
             implicit none
             {% for param in command.params %}
+            {% if variant and param is offset_param(command) %}
+            {{ variant|offset_param_type }} :: {{ param.name|identifier }}
+            {% else %}
             {{ param.type|impl_param_type(command) }} :: {{ param.name|identifier }}
+            {% endif %}
             {% endfor %}
             {% for param in command.params %}
             {% if param is optional %}
@@ -241,7 +261,9 @@ module gl
             {% endif %}
 
             {% for param in command.params %}
-            {% if param is optional %}
+            {% if variant and param is offset_param(command) %}
+            {{ param|offset_pass(variant) }}
+            {% elif param is optional %}
             if (present({{ param.name|identifier }})) then
                 {{ param|opt_pass }}
             else
@@ -258,9 +280,21 @@ module gl
             call {{ command.name|proc_pointer }}({{ command|int_arg_list }})
             {% endif %}
         {% if command is returning %}
-        end function {{ command.name|impl_proc_name }}
+        end function {{ proc_name }}
         {% else %}
-        end subroutine {{ command.name|impl_proc_name }}
+        end subroutine {{ proc_name }}
+        {% endif %}
+{% endmacro %}
+
+    contains
+
+        {% for command in feature_set.commands %}
+        {% if command is offset_command %}
+        {% for variant in command|offset_variants %}
+{{ wrapper(command, command.name|offset_proc_name(variant), variant) }}
+        {% endfor %}
+        {% else %}
+{{ wrapper(command, command.name|impl_proc_name) }}
         {% endif %}
         {% endfor %}
 
@@ -281,17 +315,24 @@ module gl
         {% endfor %}
 
         ! Convert a C string (char*) to a Fortran character string
+        ! A null pointer gives an empty string
         subroutine c_f_str(cptr, fstr)
             implicit none
             type(c_ptr), intent(in) :: cptr
             character(len=:,kind=c_char), allocatable, intent(out) :: fstr
 
-            character(len=:,kind=c_char), dimension(:), pointer :: cstr
-            integer :: i
+            character(len=1,kind=c_char), dimension(:), pointer :: cstr
+            integer :: i, n
 
-            call c_f_pointer(cptr, cstr, [c_strlen(cptr)])
-            allocate(character(len=len(cstr)) :: fstr)
-            do i = 1,len(cstr)
+            if (.not. c_associated(cptr)) then
+                allocate(character(len=0,kind=c_char) :: fstr)
+                return
+            end if
+
+            n = int(c_strlen(cptr))
+            call c_f_pointer(cptr, cstr, [n])
+            allocate(character(len=n,kind=c_char) :: fstr)
+            do i = 1,n
                 fstr(i:i) = cstr(i)
             end do
         end subroutine c_f_str
@@ -320,20 +361,18 @@ module gl
         ! to GL functions.
         subroutine f_c_strarray(fstrings, cstrings, carray)
             implicit none
-            character(len=:,kind=c_char), dimension(:), pointer, intent(in) :: fstrings
+            character(len=*,kind=c_char), dimension(:), intent(in) :: fstrings
             character(len=:,kind=c_char), dimension(:), allocatable, target, intent(out) :: cstrings
             type(c_ptr), dimension(:), allocatable, intent(out) :: carray
 
             integer :: i
 
-            if(associated(fstrings)) then
-                allocate(character(len(fstrings) + 1) :: cstrings(size(fstrings)))
-                allocate(carray(size(fstrings)))
-                do i = 1, size(fstrings)
-                    cstrings(i) = trim(fstrings(i)) // c_null_char
-                    carray(i) = c_loc(cstrings(i))
-                end do
-            end if
+            allocate(character(len=len(fstrings)+1,kind=c_char) :: cstrings(size(fstrings)))
+            allocate(carray(size(fstrings)))
+            do i = 1, size(fstrings)
+                cstrings(i) = trim(fstrings(i)) // c_null_char
+                carray(i) = c_loc(cstrings(i))
+            end do
         end subroutine f_c_strarray
 end module gl
 

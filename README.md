@@ -65,23 +65,109 @@ would take too much time and effort, so I instead rely on simple rules and some 
 
 ### Passing arrays
 
-For this reason, one important thing to remember when passing arrays to
-functions is to always pass the first element instead, and make sure that the
-data is stored contiguously in said array
+Pointer arguments to data (e.g. `const GLfloat*`, `GLint*` or `const void*`)
+are generated as assumed-rank dummy arguments (`dimension(..)`). This means that
+scalars, array elements and whole arrays of any rank can be passed directly, and the
+C function receives the address of the first element in all cases:
 
 ```fortran
-real, dimension(3) :: v
+real(kind=GLfloat), dimension(3) :: v
+real(kind=GLfloat), dimension(4,4) :: mvp
+integer(kind=GLint) :: major
 ! ...
 
-call glVertex3fv(v) ! Wrong
-call glVertex3fv(v(1)) ! Right
+call glVertex3fv(v)
+call glVertex3fv(v(1)) ! Also works, same as above
+call glUniformMatrix4fv(loc, 1, GL_FALSE, mvp)
+call glGetIntegerv(GL_MAJOR_VERSION, major)
 ```
 
-In this example, the C function expects a pointer (i.e. to the first element) but the Fortran
-interface is generated to take a scalar as input. This is because some other function
-may be able to handle both and generating code on a case-by-case basis is complicated.
-Therefore, the Fortran code takes scalars, which is more generic in the limit
-that one has to pass arrays in this manner.
+Arrays of derived types (e.g. interleaved vertex data) can be passed in the same way,
+as long as the derived type matches the expected memory layout (use `bind(C)` types to be safe).
+
+The data must be contiguous in memory. If a non-contiguous array is passed (e.g. `v(1:n:2)`),
+the compiler creates a contiguous temporary copy that only exists for the duration of the
+call. This is fine for functions that read or write the data immediately (like `glBufferData`
+or `glGetIntegerv`), but not for functions where GL keeps the pointer for later use, such as
+client-side vertex arrays (`glVertexAttribPointer` without a bound buffer in the compatibility
+profile).
+
+Do not pass a `type(c_ptr)` variable to these arguments to mean "the memory it points to":
+the argument receives the address of the variable itself, so use the actual data instead
+(or call the C function directly, see below). gfortran (at least up to version 16) also
+gets this wrong and passes the value of a scalar `type(c_ptr)` instead of its address, so the
+behaviour would not even be the same between compilers.
+
+Pointers to pointers are passed as `type(c_ptr)`: as a scalar for outputs (e.g. `glGetPointerv`),
+and as a rank-1 array for inputs (e.g. the `indices` of `glMultiDrawElements`, use
+`transfer(int(offset, kind=c_intptr_t), c_null_ptr)` for offsets in a bound buffer).
+
+### Strings
+
+Input strings (`const GLchar*`) are given as normal Fortran strings, trailing blanks are
+removed and a null character is added. Arrays of strings (`const GLchar* const*`, e.g.
+`glShaderSource`) are given as arrays of Fortran strings, each element is trimmed in the same
+way. Note that OpenGL concatenates the elements, so lines of a shader source need a
+`new_line('a')` at their end.
+
+Output strings (e.g. `glGetShaderInfoLog`) are written into a Fortran string of length at
+least `bufSize`. OpenGL writes a null character after the text, the actual length of the text
+is returned in the `length` argument:
+
+```fortran
+character(len=1024) :: log
+integer(kind=GLsizei) :: length
+
+call glGetShaderInfoLog(shader, len(log), length, log)
+print *, log(1:length)
+```
+
+`glGetString` and `glGetStringi` return a copy of the string as a Fortran allocatable
+string, which is empty if OpenGL returns a null pointer (e.g. on errors).
+
+### Buffer offsets
+
+Some functions take a `const void*` that is, in modern OpenGL, an offset (in bytes) into the
+currently bound buffer object rather than a pointer to client memory. This is the case of
+`glVertexAttribPointer` (and its `I`/`L` variants), the `glDrawElements` family, the `*Indirect`
+draw functions, and the legacy `gl*Pointer` functions.
+
+For these functions, a generic interface is generated so that the offset can be given directly
+as an integer (of 32 or 64 bits), like `(void*)offset` in C:
+
+```fortran
+type, bind(C) :: vertex
+    real(kind=GLfloat) :: pos(3), uv(2)
+end type vertex
+type(vertex) :: v
+! ...
+
+call glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, int(c_sizeof(v)), 0)
+call glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, int(c_sizeof(v)), 3*c_sizeof(v%pos(1)))
+call glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0)
+```
+
+The offset argument can also be a `type(c_ptr)`, which is passed as is to OpenGL. This is
+needed for client-side arrays in the compatibility profile (e.g. `c_loc(array)`, the array must then
+have the `target` attribute and stay alive as long as OpenGL uses it).
+
+Unlike other pointer arguments, the offset argument is not optional: pass `0` instead of omitting it.
+
+### Calling the C functions directly
+
+The Fortran wrappers cannot cover every possible use of every pointer argument. If a wrapper does
+not fit a particular use case (e.g. passing an offset to `glTexImage2D` while a pixel unpack buffer
+is bound), the loaded C function can be called directly through its procedure pointer, prefixed
+with `glad_`. These take the C types from `iso_c_binding` (pointers are passed as `type(c_ptr)`
+by value):
+
+```fortran
+call glad_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, &
+                       transfer(0_c_intptr_t, c_null_ptr))
+```
+
+These pointers are `null()` until `gladLoadGL` is called, and remain `null()` for functions that
+could not be loaded, which can be checked with `associated(glad_glTexImage2D)`.
 
 ### Testing
 

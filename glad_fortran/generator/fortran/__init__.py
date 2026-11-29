@@ -77,6 +77,32 @@ _GL_VENDOR_SUFFIXES = [
     'NV', 'AMD', 'APPLE', 'ARB', 'ATI', 'EXT', 'INTEL', 'KHR', 'MESA', 'OES', 'SUN'
 ]
 
+# Parameters (const void*) that are represent offsets into a buffer.
+# They are matched by name and type, see is_offset_param.
+_GL_OFFSET_PARAM_NAMES = [
+    'pointer', 'indices', 'indirect'
+]
+
+# Commands with parameters matching offset pointers but that are taking memory
+# buffers
+_GL_OFFSET_PARAM_EXCLUDED = [
+    'glNewObjectBufferATI', 'glUpdateObjectBufferATI',
+    'glPixelDataRangeNV', 'glVertexArrayRangeNV', 'glTextureRangeAPPLE'
+]
+
+# Input strings declared as non const char* in the specification:
+# command -> parameter names
+_GL_INPUT_STRING_PARAMS = {
+    'glGetPerfQueryIdByNameINTEL': ['queryName'],
+}
+
+# Variants of the generic interface for commands taking an offset:
+_GL_OFFSET_VARIANTS = {
+    'i32': ('_i32', 'integer(kind=c_int32_t)'),
+    'i64': ('_i64', 'integer(kind=c_int64_t)'),
+    'ptr': ('_ptr', 'type(c_ptr)'),
+}
+
 _F_INT_KINDS = [
     'c_short', 'c_int', 'c_long', 'c_long_long',
     'c_signed_char', 'c_size_t', 'c_intptr_t',
@@ -104,7 +130,7 @@ def enum_type_kind(enum, feature_set):
     elif enum.value.lstrip('+-').isdigit():
         return 'c_int'
     else:
-        return NotImplementedError(f'Unhandled enumeration type kind: {enum.name} = {enum.value}')
+        raise NotImplementedError(f'Unhandled enumeration type kind: {enum.name} = {enum.value}')
 
 
 def enum_type(enum, feature_set):
@@ -171,12 +197,14 @@ def interface_param_type(type_):
     # Sanity check
     if (parsed_type.is_pointer > 2) or \
        (is_void(parsed_type) and not parsed_type.is_pointer):
-        raise NotImplementedError(f'Unhandled parameter type: {parsed_type.type}{'*'*parsed_type.is_pointer}')
+        raise NotImplementedError(f'Unhandled parameter type: {parsed_type.type}{"*"*parsed_type.is_pointer}')
 
     type_decl = ''
 
     # Base type
     # This should be straightforward for C interfaces
+    # const char* are input strings, passed as null-terminated character arrays.
+    # const char** are arrays of pointers to null-terminated strings.
     # Non const char* should be buffers so we treat them as pointers instead of
     # converting to null-terminated C string
     if is_char(parsed_type) and parsed_type.is_pointer == 1 and parsed_type.is_const:
@@ -184,29 +212,28 @@ def interface_param_type(type_):
     elif is_char(parsed_type) and parsed_type.is_pointer == 2 and parsed_type.is_const:
         type_decl = f'type(c_ptr)'
     # Because pointers to scalars and arrays are ambiguous -> all c_ptr
-    elif is_typedef_ptr(parsed_type) or is_cl_ptr(parsed_type):
+    elif parsed_type.is_pointer > 0:
+        type_decl = 'type(c_ptr)'
+    elif is_typedef_ptr(parsed_type):
         type_decl = 'type(c_ptr)'
     elif is_typedef_funptr(parsed_type):
         type_decl = 'type(c_funptr)'
     elif is_GLhandleARB(parsed_type):
         type_decl = macro_type(parsed_type.type)
-    elif parsed_type.is_pointer > 0:
-        type_decl = 'type(c_ptr)'
     # Then handle non-pointer
     elif is_int(parsed_type) or is_bool(parsed_type):
         type_decl = f'integer(kind={parsed_type.type})'
     elif is_real(parsed_type):
         type_decl = f'real(kind={parsed_type.type})'
     else:
-        raise NotImplementedError(f'Unhandled parameter type: {parsed_type.type}{'*'*parsed_type.is_pointer}')
+        raise NotImplementedError(f'Unhandled parameter type: {parsed_type.type}{"*"*parsed_type.is_pointer}')
 
     # Additional type specs
-    if is_char(parsed_type):
+    # Only input strings and arrays of strings are passed by reference, every
+    # other pointer is passed as a type(c_ptr) by value
+    if is_char(parsed_type) and parsed_type.is_pointer > 0 and parsed_type.is_const:
         type_decl += ', dimension(*)'
-
-    if parsed_type.is_pointer == 0 or \
-       (parsed_type.is_pointer == 1 and not is_char(parsed_type)) or \
-       is_GLhandleARB(parsed_type):
+    else:
         type_decl += ', value'
 
     if parsed_type.is_const or \
@@ -240,7 +267,7 @@ def impl_return_type(command):
         return macro_type(parsed_type.type)
     # Sanity check
     elif parsed_type.is_pointer > 0:
-        raise NotImplementedError(f'Unhandled pointer return type: {parsed_type.type}{'*'*parsed_type.is_pointer}')
+        raise NotImplementedError(f'Unhandled pointer return type: {parsed_type.type}{"*"*parsed_type.is_pointer}')
     elif is_int(parsed_type) or is_bool(parsed_type):
         return f'integer(kind={parsed_type.type})'
     elif is_real(parsed_type):
@@ -257,21 +284,19 @@ def impl_param_type(type_, command):
     if is_char(parsed_type) and parsed_type.is_pointer == 1:
         type_decl = f'character(len=*,kind={parsed_type.type})'
     elif is_char(parsed_type) and parsed_type.is_pointer == 2 and parsed_type.is_const:
-        type_decl = f'character(len=:,kind={parsed_type.type})'
+        type_decl = f'character(len=*,kind={parsed_type.type})'
     # TODO Compatibility, Assumed type is Fortran 2018
     elif is_void(parsed_type) and parsed_type.is_pointer == 1:
         type_decl = 'type(*)'
     elif is_typedef_ptr(parsed_type) or is_cl_ptr(parsed_type):
         type_decl = 'type(c_ptr)'
+    # Pointers to pointers (e.g. void** outputs or const void* const* inputs)
+    # are arrays of type(c_ptr)
     elif parsed_type.is_pointer == 2:
         type_decl = 'type(c_ptr)'
+    # Abstract interfaces with the same name as the C typedef are defined in the module
     elif is_typedef_funptr(parsed_type):
-        if command.name == 'glDebugMessageCallback':
-            return 'procedure(GLDEBUGPROC), optional'
-        elif command.name == 'glDebugMessageCallbackAMD':
-            return 'procedure(GLDEBUGPROCAMD), optional'
-        elif command.name == 'glDebugMessageCallbackARB':
-            return 'procedure(GLDEBUGPROCARB), optional'
+        return f'procedure({parsed_type.type}), optional'
     elif is_GLhandleARB(parsed_type):
         type_decl = macro_type(parsed_type.type)
     elif is_int(parsed_type) or is_bool(parsed_type):
@@ -279,13 +304,16 @@ def impl_param_type(type_, command):
     elif is_real(parsed_type):
         type_decl = f'real(kind={parsed_type.type})'
     else:
-        raise NotImplementedError(f'Unhandled parameter type: {parsed_type.type}{'*'*parsed_type.is_pointer}')
+        raise NotImplementedError(f'Unhandled parameter type: {parsed_type.type}{"*"*parsed_type.is_pointer}')
 
     if is_char(parsed_type) and parsed_type.is_pointer == 2 and parsed_type.is_const:
         type_decl += ', dimension(:)'
-        type_decl += ', pointer'
 
-    if parsed_type.is_pointer == 1 and not (is_char(parsed_type) and parsed_type.is_const):
+    type_decl += data_pointer_dimension(parsed_type)
+
+    # Output string buffers and data pointers are passed using c_loc
+    if is_data_pointer_type(parsed_type) or \
+       (is_char(parsed_type) and parsed_type.is_pointer == 1 and not parsed_type.is_const):
         type_decl += ', target'
 
     if is_optional_type(parsed_type):
@@ -312,10 +340,10 @@ def intermediate_var(param):
     parsed_type = get_parsed_type(type_)
 
     if is_char(parsed_type) and parsed_type.is_pointer == 2:
-        return f'character(len=:,kind={parsed_type.type}), dimension(:), allocatable :: {int_identifier(name)}str\n' + \
+        return f'character(len=:,kind={parsed_type.type}), dimension(:), allocatable, target :: {int_identifier(name)}str\n' + \
                ' '*12 + f'type(c_ptr), dimension(:), allocatable :: {int_identifier(name)}'
     else:
-        raise NotImplementedError(f'Unhandled intermediate type: {parsed_type.type}{'*'*parsed_type.is_pointer}')
+        raise NotImplementedError(f'Unhandled intermediate type: {parsed_type.type}{"*"*parsed_type.is_pointer}')
 
 
 def int_var_pass(param):
@@ -326,7 +354,7 @@ def int_var_pass(param):
     if is_char(parsed_type) and parsed_type.is_pointer == 2:
         return f'call f_c_strarray({arg_identifier(name)}, {int_identifier(name)}str, {int_identifier(name)})'
     else:
-        raise RuntimeError(f'Unhandled intermediate type: {parsed_type.type}{'*'*parsed_type.is_pointer}')
+        raise RuntimeError(f'Unhandled intermediate type: {parsed_type.type}{"*"*parsed_type.is_pointer}')
 
 
 # --- C Pointer arguments shown as Fortran optional arguments using intermediate
@@ -338,9 +366,38 @@ def is_optional(param):
     return is_optional_type(parsed_type)
 
 
+def is_data_pointer_type(parsed_type):
+    # Pointers to data (T*, including void*), and pointers to pointers
+    # (T**, passed as arrays of type(c_ptr)), except strings.
+    # They are passed to C using c_loc.
+    return (parsed_type.is_pointer == 1 and
+            (is_void(parsed_type) or is_int(parsed_type) or is_bool(parsed_type) or
+             is_real(parsed_type) or is_GLhandleARB(parsed_type))) or \
+           (parsed_type.is_pointer == 2 and not is_char(parsed_type))
+
+
+def data_pointer_dimension(parsed_type):
+    # Pointers to data are assumed-rank so that scalars, array elements and
+    # whole arrays of any rank can be passed.
+    # Except when the actual argument is a type(c_ptr): gfortran (at least up
+    # to 16.2) gives the value of a scalar type(c_ptr) instead of its address
+    # when it is passed to an assumed-rank dummy argument. Pointers to pointers
+    # are thus either scalar (outputs, e.g. glGetPointerv) or rank-1 arrays
+    # (inputs, e.g. glMultiDrawElements), and so are GLhandleARB* (type(c_ptr)
+    # on macOS, only used for an output array in glGetAttachedObjectsARB).
+    if not is_data_pointer_type(parsed_type):
+        return ''
+    elif parsed_type.is_pointer == 2:
+        return ', dimension(:), contiguous' if parsed_type.is_const else ''
+    elif is_GLhandleARB(parsed_type):
+        return ', dimension(:), contiguous'
+    else:
+        return ', dimension(..), contiguous'
+
+
 def is_optional_type(parsed_type):
     return (parsed_type.is_pointer > 0 or is_typedef_ptr(parsed_type) or is_cl_ptr(parsed_type) or is_typedef_funptr(parsed_type)) and \
-           not is_char(parsed_type) and not is_GLhandleARB(parsed_type)
+           not is_char(parsed_type)
 
 
 def opt_type(type_):
@@ -352,7 +409,7 @@ def opt_type(type_):
     elif is_typedef_funptr(parsed_type):
         return 'type(c_funptr)'
     else:
-        raise RuntimeError(f'Unhandled optional type: {parsed_type.type}{'*'*parsed_type.is_pointer}')
+        raise RuntimeError(f'Unhandled optional type: {parsed_type.type}{"*"*parsed_type.is_pointer}')
 
 
 def opt_identifier(name):
@@ -364,8 +421,7 @@ def opt_pass(param):
     name = param.name
     parsed_type = get_parsed_type(type_)
 
-    if parsed_type.is_pointer == 1 and \
-       (is_void(parsed_type) or is_int(parsed_type) or is_bool(parsed_type) or is_real(parsed_type)):
+    if is_data_pointer_type(parsed_type):
         return f'{opt_identifier(name)} = c_loc({arg_identifier(name)})'
     elif is_typedef_funptr(parsed_type):
         return f'{opt_identifier(name)} = c_funloc({arg_identifier(name)})'
@@ -382,6 +438,46 @@ def opt_null(param):
         return f'{opt_identifier(name)} = c_null_funptr'
     else:
         return f'{opt_identifier(name)} = c_null_ptr'
+
+
+# --- For commands taking a const void* that is an offset into a
+#     buffer, get a generic interface with one specific procedure per
+#     variant (32-bit integer, 64-bit integer, and c_ptr)
+def is_offset_param(param, command):
+    parsed_type = get_parsed_type(param.type)
+
+    return command.name not in _GL_OFFSET_PARAM_EXCLUDED and \
+           param.name in _GL_OFFSET_PARAM_NAMES and \
+           parsed_type.is_pointer == 1 and parsed_type.is_const and is_void(parsed_type)
+
+
+def is_offset_command(command):
+    return any(is_offset_param(param, command) for param in command.params)
+
+
+def offset_variants(command):
+    return list(_GL_OFFSET_VARIANTS.keys())
+
+
+def offset_proc_name(name, variant):
+    return name + _GL_OFFSET_VARIANTS[variant][0]
+
+
+def offset_param_type(variant):
+    return _GL_OFFSET_VARIANTS[variant][1] + ', intent(in)'
+
+
+def offset_pass(param, variant):
+    name = param.name
+
+    if variant == 'ptr':
+        return f'{opt_identifier(name)} = {arg_identifier(name)}'
+    else:
+        return f'{opt_identifier(name)} = transfer(int({arg_identifier(name)}, kind=c_intptr_t), c_null_ptr)'
+
+
+def generic_procedure_list(command):
+    return ', &\n            '.join(offset_proc_name(command.name, v) for v in offset_variants(command))
 
 
 # --- Generate function signature/call argument list
@@ -402,7 +498,7 @@ def forward_arg(param):
     parsed_type = get_parsed_type(type_)
 
     if is_char(parsed_type) and parsed_type.is_pointer == 1:
-        if parsed_type.is_const or name == 'glGetPerfQueryIdByNameINTEL':
+        if parsed_type.is_const:
             return f'f_c_str({arg_identifier(name)})'
         else:
             return f'c_loc({arg_identifier(name)})'
@@ -480,6 +576,27 @@ def format_result(command):
 #        block += '\n    end interface ' + name
 #
 #    return block
+
+
+# --- Wrap long text in comments, the standard limits all lines (including
+#     comments) to 132 characters
+def comment_wrap(text, width=100, prefix='!    '):
+    # Break after spaces and commas, and split words that are still too long
+    tokens = []
+    for token in re.split(r'(?<=[ ,])', text):
+        while len(token) > width:
+            tokens.append(token[:width])
+            token = token[width:]
+        if token:
+            tokens.append(token)
+
+    lines = ['']
+    for token in tokens:
+        if lines[-1] and len(lines[-1]) + len(token) > width:
+            lines.append('')
+        lines[-1] += token
+
+    return ('\n' + prefix).join(line.rstrip() for line in lines)
 
 
 # ---  Type testing functions
@@ -646,13 +763,23 @@ class FortranGenerator(JinjaGenerator):
             opt_null=opt_null,
             proc_pointer=proc_pointer,
 
+            offset_variants=offset_variants,
+            offset_proc_name=offset_proc_name,
+            offset_param_type=offset_param_type,
+            offset_pass=offset_pass,
+            generic_procedure_list=generic_procedure_list,
+
+            comment_wrap=comment_wrap,
+
 #            make_generic_interfaces=make_generic_interfaces,
         )
 
         self.environment.tests.update(
             returning=is_returning,
             requiring_int_var=is_requiring_int_var,
-            optional=is_optional
+            optional=is_optional,
+            offset_param=is_offset_param,
+            offset_command=is_offset_command
         )
 
     @property
@@ -687,15 +814,24 @@ class FortranGenerator(JinjaGenerator):
 
     def modify_feature_set(self, spec, feature_set, config):
         self._remove_empty_enums(feature_set)
+        self._fix_input_strings(feature_set)
 
         return feature_set
 
+    def _fix_input_strings(self, feature_set):
+        # Some input strings are declared as non const char* in the specification,
+        # which would make them output buffers. Mark them as const so that they
+        # are converted to null-terminated C strings.
+        for command in feature_set.commands:
+            names = _GL_INPUT_STRING_PARAMS.get(command.name, [])
+            for param in command.params:
+                if param.name in names:
+                    param.type.is_const = True
+
     def _remove_empty_enums(self, feature_set):
-        """
-        There are some enums which are simply empty:
-        https://github.com/KhronosGroup/Vulkan-Docs/issues/1754
-        they need to be removed, we need to also remove any type which is an alias to that empty enum.
-        """
+        # There are some enums which are simply empty:
+        # https://github.com/KhronosGroup/Vulkan-Docs/issues/1754
+        # they need to be removed, we need to also remove any type which is an alias to that empty enum.
         to_remove = set()
 
         for typ in (t for t in feature_set.types if isinstance(t, EnumType)):
