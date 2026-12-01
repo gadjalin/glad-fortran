@@ -151,8 +151,13 @@ module gl
     ! -------------
 
     {% for enum in feature_set.enums %}
+    {% if enum is valid_enum %}
     {{ enum|enum_type }}, parameter :: {{ enum.name }} &
         = {{ enum|enum_value }}
+    {% else %}
+    ! Not included, the name is longer than the Fortran limit
+    ! {{ enum.name }} = {{ enum|enum_value }}
+    {% endif %}
     {% endfor %}
 
     ! -------------
@@ -165,11 +170,28 @@ module gl
     {% endfor %}
 
     ! -------------
+    ! Versions and extensions supported by the current context
+    ! -------------
+
+    {% for feature in feature_set.features %}
+    logical, protected :: GLAD_{{ feature.name }} = .false.
+    {% endfor %}
+    {% for extension in feature_set.extensions %}
+    logical, protected :: GLAD_{{ extension.name }} = .false.
+    {% endfor %}
+
+    private :: glad_reset, glad_get_extensions, glad_has_extension
+    private :: glad_parse_version, glad_parse_int
+    {% for api in feature_set.info.apis %}
+    private :: glad_find_core_{{ api }}
+    {% endfor %}
+
+    ! -------------
     ! Generic interfaces
     ! -------------
 
     {% for command in feature_set.commands %}
-    {% if command is offset_command %}
+    {% if command is generic_command %}
     interface {{ command.name|impl_proc_name }}
         module procedure &
             {{ command|generic_procedure_list }}
@@ -242,8 +264,10 @@ module gl
         {% endif %}
             implicit none
             {% for param in command.params %}
-            {% if variant and param is offset_param(command) %}
-            {{ variant|offset_param_type }} :: {{ param.name|identifier }}
+            {% if variant and variant.offset and param is offset_param(command) %}
+            {{ variant.offset|offset_param_type }} :: {{ param.name|identifier }}
+            {% elif variant and param.name in variant.sizes %}
+            {{ variant.sizes[param.name]|size_param_type }} :: {{ param.name|identifier }}
             {% else %}
             {{ param.type|impl_param_type(command) }} :: {{ param.name|identifier }}
             {% endif %}
@@ -264,8 +288,8 @@ module gl
             {% endif %}
 
             {% for param in command.params %}
-            {% if variant and param is offset_param(command) %}
-            {{ param|offset_pass(variant) }}
+            {% if variant and variant.offset and param is offset_param(command) %}
+            {{ param|offset_pass(variant.offset) }}
             {% elif param is optional %}
             if (present({{ param.name|identifier }})) then
                 {{ param|opt_pass }}
@@ -279,11 +303,11 @@ module gl
             {% endfor %}
             {% if command is returning %}
             {% if command is requiring_int_result %}
-            int_res = {{ command.name|proc_pointer }}({{ command|int_arg_list }})
+            int_res = {{ command.name|proc_pointer }}({{ command|int_arg_list(variant) }})
             {% endif %}
-            {{ command|format_result }}
+            {{ command|format_result(variant) }}
             {% else %}
-            call {{ command.name|proc_pointer }}({{ command|int_arg_list }})
+            call {{ command.name|proc_pointer }}({{ command|int_arg_list(variant) }})
             {% endif %}
         {% if command is returning %}
         end function {{ proc_name }}
@@ -295,9 +319,9 @@ module gl
     contains
 
         {% for command in feature_set.commands %}
-        {% if command is offset_command %}
-        {% for variant in command|offset_variants %}
-{{ wrapper(command, command.name|offset_proc_name(variant), variant) }}
+        {% if command is generic_command %}
+        {% for variant in command|variants %}
+{{ wrapper(command, command.name|variant_proc_name(variant), variant) }}
         {% endfor %}
         {% else %}
 {{ wrapper(command, command.name|impl_proc_name) }}
@@ -305,20 +329,174 @@ module gl
         {% endfor %}
 
         {% for api in feature_set.info.apis %}
-        function gladLoad{{ api|api }}(loadfn) result(success)
+        ! Load the versions and extensions supported by the current context.
+        ! Returns the version of the context (major*10000 + minor, see gladVersionMajor/gladVersionMinor), or 0 on failure.
+        function gladLoad{{ api|api }}(loadfn) result(version)
             implicit none
             procedure(GLADloadfunc) :: loadfn
-            logical :: success
-            success = .false.
+            integer :: version
 
-            {% for command in feature_set.commands %}
-            call c_f_procpointer(loadfn("{{ command.name }}"),&
-                                 {{ command.name|proc_pointer }})
+            integer :: major, minor
+            character(len=:,kind=c_char), allocatable :: exts
+
+            version = 0
+            call glad_reset()
+
+            call c_f_procpointer(loadfn("glGetString"), glad_glGetString)
+            if (.not. associated(glad_glGetString)) return
+
+            call glad_find_core_{{ api }}(major, minor)
+            if (major == 0) return
+
+            {% for feature, commands in loadable(feature_set.features, api) %}
+            if (GLAD_{{ feature.name }}) then
+                {% for command in commands %}
+                call c_f_procpointer(loadfn("{{ command.name }}"), &
+                                     {{ command.name|proc_pointer }})
+                {% endfor %}
+            end if
             {% endfor %}
 
-            if (associated(glad_glGetString)) success = .true.
+            call glad_get_extensions(exts)
+            {% for extension in feature_set.extensions if extension.supports(api) %}
+            GLAD_{{ extension.name }} = &
+                glad_has_extension(exts, "{{ extension.name }}")
+            {% endfor %}
+
+            {% for extension, commands in loadable(feature_set.extensions, api) %}
+            if (GLAD_{{ extension.name }}) then
+                {% for command in commands %}
+                call c_f_procpointer(loadfn("{{ command.name }}"), &
+                                     {{ command.name|proc_pointer }})
+                {% endfor %}
+            end if
+            {% endfor %}
+
+            version = major*10000 + minor
         end function gladLoad{{ api|api }}
+
+        ! Read the version of the context and set the version flags
+        subroutine glad_find_core_{{ api }}(major, minor)
+            implicit none
+            integer, intent(out) :: major, minor
+
+            character(len=:,kind=c_char), allocatable :: version
+
+            call c_f_str(glad_glGetString(GL_VERSION), version)
+            call glad_parse_version(version, major, minor)
+
+            {% for feature in feature_set.features if feature.supports(api) %}
+            GLAD_{{ feature.name }} = (major == {{ feature.version.major }} .and. minor >= {{ feature.version.minor }}) &
+                .or. major > {{ feature.version.major }}
+            {% endfor %}
+        end subroutine glad_find_core_{{ api }}
         {% endfor %}
+
+        ! Major version from gladLoad*
+        elemental function gladVersionMajor(version) result(major)
+            implicit none
+            integer, intent(in) :: version
+            integer :: major
+            major = version / 10000
+        end function gladVersionMajor
+
+        ! Minor version from gladLoad*
+        elemental function gladVersionMinor(version) result(minor)
+            implicit none
+            integer, intent(in) :: version
+            integer :: minor
+            minor = mod(version, 10000)
+        end function gladVersionMinor
+
+        ! Reset all function pointers and flags
+        subroutine glad_reset()
+            implicit none
+            {% for command in feature_set.commands %}
+            {{ command.name|proc_pointer }} => null()
+            {% endfor %}
+            {% for feature in feature_set.features %}
+            GLAD_{{ feature.name }} = .false.
+            {% endfor %}
+            {% for extension in feature_set.extensions %}
+            GLAD_{{ extension.name }} = .false.
+            {% endfor %}
+        end subroutine glad_reset
+
+        ! Get the list of extensions supported by the context
+        ! as a single string, separated by spaces
+        subroutine glad_get_extensions(exts)
+            implicit none
+            character(len=:,kind=c_char), allocatable, intent(out) :: exts
+
+            character(len=:,kind=c_char), allocatable :: ext
+            {% if 'glGetStringi' in command_names %}
+            integer(kind=GLint), target :: n
+            integer(kind=GLuint) :: i
+
+            ! glGetStringi is only loaded for OpenGL >= 3.0
+            if (associated(glad_glGetStringi) .and. associated(glad_glGetIntegerv)) then
+                n = 0
+                call glad_glGetIntegerv(GL_NUM_EXTENSIONS, c_loc(n))
+                exts = ' '
+                do i = 0, n-1
+                    call c_f_str(glad_glGetStringi(GL_EXTENSIONS, i), ext)
+                    exts = exts // ext // ' '
+                end do
+                return
+            end if
+            {% endif %}
+
+            call c_f_str(glad_glGetString(GL_EXTENSIONS), ext)
+            exts = ' ' // ext // ' '
+        end subroutine glad_get_extensions
+
+        pure function glad_has_extension(exts, name) result(found)
+            implicit none
+            character(len=*,kind=c_char), intent(in) :: exts
+            character(len=*,kind=c_char), intent(in) :: name
+            logical :: found
+            found = index(exts, ' ' // name // ' ') > 0
+        end function glad_has_extension
+
+        ! Parse a version string containing "<major>.<minor>"
+        pure subroutine glad_parse_version(str, major, minor)
+            implicit none
+            character(len=*,kind=c_char), intent(in) :: str
+            integer, intent(out) :: major, minor
+
+            integer :: i
+
+            minor = 0
+            i = scan(str, '0123456789')
+            if (i == 0) then
+                major = 0
+                return
+            end if
+            call glad_parse_int(str, i, major)
+            if (i <= len(str)) then
+                if (str(i:i) == '.') then
+                    i = i + 1
+                    call glad_parse_int(str, i, minor)
+                end if
+            end if
+        end subroutine glad_parse_version
+
+        pure subroutine glad_parse_int(str, i, value)
+            implicit none
+            character(len=*,kind=c_char), intent(in) :: str
+            integer, intent(inout) :: i
+            integer, intent(out) :: value
+
+            integer :: d
+
+            value = 0
+            do while (i <= len(str))
+                d = index('0123456789', str(i:i)) - 1
+                if (d < 0) exit
+                value = 10*value + d
+                i = i + 1
+            end do
+        end subroutine glad_parse_int
 
         ! Convert a C string (char*) to a Fortran character string
         ! The string is copied, a null pointer gives an empty string

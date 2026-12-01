@@ -21,7 +21,7 @@ program gl_glfw
 
     call glfwMakeContextCurrent(window)
 
-    if (.not. gladLoadGL(glfwGetProcAddress)) stop 'gladLoadGL()'
+    if (gladLoadGL(glfwGetProcAddress) == 0) stop 'gladLoadGL()'
 
     do
         call glfwPollEvents()

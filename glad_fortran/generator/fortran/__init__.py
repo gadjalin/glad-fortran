@@ -1,3 +1,5 @@
+import itertools
+import logging
 import re
 
 import glad
@@ -44,27 +46,23 @@ _GL_TYPEDEF_FUNPTR = [
 ]
 
 # Parameters (const void*) that represent offsets into a buffer.
-# They are matched by name and type, see is_offset_param.
 _GL_OFFSET_PARAM_NAMES = [
     'pointer', 'indices', 'indirect'
 ]
 
-# Commands with parameters matching offset pointers but that are taking memory
-# buffers
+# Commands with parameters matching offset pointers but that are taking memory buffers
 _GL_OFFSET_PARAM_EXCLUDED = [
     'glNewObjectBufferATI', 'glUpdateObjectBufferATI',
     'glPixelDataRangeNV', 'glVertexArrayRangeNV', 'glTextureRangeAPPLE'
 ]
 
-# Input strings declared as non const char* in the specification:
-# command -> parameter names
+# Input strings declared as non const char* in the specification
 _GL_INPUT_STRING_PARAMS = {
     'glGetPerfQueryIdByNameINTEL': ['queryName'],
 }
 
 # Pointer parameters (void*) that are opaque handles or values rather than
 # pointers to data. They are passed as type(c_ptr) as is.
-# command -> parameter names
 _GL_HANDLE_PARAMS = {
     'glObjectPtrLabel': ['ptr'],
     'glGetObjectPtrLabel': ['ptr'],
@@ -79,11 +77,26 @@ _GL_HANDLE_PARAMS = {
     'glVDPAURegisterVideoSurfaceWithPictureStructureNV': ['vdpSurface'],
 }
 
-# Variants of the generic interface for commands taking an offset:
+# Maximum length of a name in Fortran
+_F_MAX_NAME_LENGTH = 63
+
+# Variants of the generic interface for commands taking an offset
 _GL_OFFSET_VARIANTS = {
     'i32': ('_i32', 'integer(kind=c_int32_t)'),
     'i64': ('_i64', 'integer(kind=c_int64_t)'),
     'ptr': ('_ptr', 'type(c_ptr)'),
+}
+
+# Types of the size and offset parameters that are accepted as both
+# 32-bit and 64-bit integers by the generic interfaces
+_GL_SIZE_TYPES = [
+    'GLsizeiptr', 'GLintptr', 'GLsizeiptrARB', 'GLintptrARB'
+]
+
+# Variants of the generic interface for each size parameter
+_GL_SIZE_VARIANTS = {
+    'i32': ('4', 'integer(kind=c_int32_t)'),
+    'i64': ('8', 'integer(kind=c_int64_t)'),
 }
 
 _F_INT_KINDS = [
@@ -188,8 +201,7 @@ def interface_param_type(type_):
     # This should be straightforward for C interfaces
     # const char* are input strings, passed as null-terminated character arrays.
     # const char** are arrays of pointers to null-terminated strings.
-    # Non const char* should be buffers so we treat them as pointers instead of
-    # converting to null-terminated C string
+    # Non const char* should be buffers so we don't convert to null-terminated C string
     if is_char(parsed_type) and parsed_type.is_pointer == 1 and parsed_type.is_const:
         type_decl = f'character(len=1,kind={parsed_type.type})'
     elif is_char(parsed_type) and parsed_type.is_pointer == 2 and parsed_type.is_const:
@@ -270,7 +282,7 @@ def impl_param_type(type_, command):
         type_decl = f'character(len=*,kind={parsed_type.type})'
     elif is_handle_ptr(parsed_type):
         type_decl = 'type(c_ptr)'
-    # TODO Compatibility, Assumed type is Fortran 2018
+    # ! Assumed type is Fortran 2018 !
     elif is_void(parsed_type) and parsed_type.is_pointer == 1:
         type_decl = 'type(*)'
     elif is_typedef_ptr(parsed_type) or is_cl_ptr(parsed_type):
@@ -369,12 +381,6 @@ def is_data_pointer_type(parsed_type):
 def data_pointer_dimension(parsed_type):
     # Pointers to data are assumed-rank so that scalars, array elements and
     # whole arrays of any rank can be passed.
-    # Except when the actual argument is a type(c_ptr): gfortran (at least up
-    # to 16.2) gives the value of a scalar type(c_ptr) instead of its address
-    # when it is passed to an assumed-rank dummy argument. Pointers to pointers
-    # are thus either scalar (outputs, e.g. glGetPointerv) or rank-1 arrays
-    # (inputs, e.g. glMultiDrawElements), and so are GLhandleARB* (type(c_ptr)
-    # on macOS, only used for an output array in glGetAttachedObjectsARB).
     if not is_data_pointer_type(parsed_type):
         return ''
     elif parsed_type.is_pointer == 2:
@@ -430,9 +436,11 @@ def opt_null(param):
         return f'{opt_identifier(name)} = c_null_ptr'
 
 
-# --- For commands taking a const void* that is an offset into a
-#     buffer, get a generic interface with one specific procedure per
-#     variant (32-bit integer, 64-bit integer, and c_ptr)
+# --- Generic interfaces, with one specific procedure per variant:
+#     - for commands taking a const void* that is an offset into a buffer, one
+#       variant per type of offset (32-bit integer, 64-bit integer, and c_ptr)
+#     - for commands taking sizes or offsets as GLsizeiptr/GLintptr, one variant
+#       per combination of 32-bit and 64-bit integers for these parameters
 def is_offset_param(param, command):
     parsed_type = get_parsed_type(param.type)
 
@@ -445,29 +453,63 @@ def is_offset_command(command):
     return any(is_offset_param(param, command) for param in command.params)
 
 
-def offset_variants(command):
-    return list(_GL_OFFSET_VARIANTS.keys())
+def is_size_param(param):
+    parsed_type = get_parsed_type(param.type)
+
+    return parsed_type.is_pointer == 0 and parsed_type.type in _GL_SIZE_TYPES
 
 
-def offset_proc_name(name, variant):
-    return name + _GL_OFFSET_VARIANTS[variant][0]
+def is_generic_command(command):
+    return is_offset_command(command) or any(is_size_param(param) for param in command.params)
 
 
-def offset_param_type(variant):
-    return _GL_OFFSET_VARIANTS[variant][1] + ', intent(in)'
+class Variant(object):
+    def __init__(self, offset, sizes):
+        # Offset variant
+        self.offset = offset
+        # Size variant
+        self.sizes = sizes
+
+    @property
+    def suffix(self):
+        suffix = _GL_OFFSET_VARIANTS[self.offset][0] if self.offset else ''
+        if self.sizes:
+            suffix += '_s' + ''.join(_GL_SIZE_VARIANTS[v][0] for v in self.sizes.values())
+        return suffix
 
 
-def offset_pass(param, variant):
+def variants(command):
+    offsets = list(_GL_OFFSET_VARIANTS.keys()) if is_offset_command(command) else [None]
+    size_params = [param.name for param in command.params if is_size_param(param)]
+
+    return [Variant(offset, dict(zip(size_params, sizes)))
+            for offset in offsets
+            for sizes in itertools.product(_GL_SIZE_VARIANTS.keys(), repeat=len(size_params))]
+
+
+def variant_proc_name(name, variant):
+    return name + variant.suffix
+
+
+def offset_param_type(offset):
+    return _GL_OFFSET_VARIANTS[offset][1] + ', intent(in)'
+
+
+def size_param_type(size):
+    return _GL_SIZE_VARIANTS[size][1] + ', intent(in)'
+
+
+def offset_pass(param, offset):
     name = param.name
 
-    if variant == 'ptr':
+    if offset == 'ptr':
         return f'{opt_identifier(name)} = {arg_identifier(name)}'
     else:
         return f'{opt_identifier(name)} = transfer(int({arg_identifier(name)}, kind=c_intptr_t), c_null_ptr)'
 
 
 def generic_procedure_list(command):
-    return ', &\n            '.join(offset_proc_name(command.name, v) for v in offset_variants(command))
+    return ', &\n            '.join(variant_proc_name(command.name, v) for v in variants(command))
 
 
 # --- Generate function signature/call argument list
@@ -482,12 +524,15 @@ def input_arg_list(command):
         return ''
 
 
-def forward_arg(param):
+def forward_arg(param, variant=None):
     type_ = param.type
     name = param.name
     parsed_type = get_parsed_type(type_)
 
-    if is_char(parsed_type) and parsed_type.is_pointer == 1:
+    # Sizes given as 32-bit or 64-bit integers are converted to the C type
+    if variant and name in variant.sizes:
+        return f'int({arg_identifier(name)}, kind={parsed_type.type})'
+    elif is_char(parsed_type) and parsed_type.is_pointer == 1:
         if parsed_type.is_const:
             return f'f_c_str({arg_identifier(name)})'
         else:
@@ -500,16 +545,16 @@ def forward_arg(param):
         return arg_identifier(name)
 
 
-def int_arg_list(command):
+def int_arg_list(command, variant=None):
     if len(command.params) > 0:
         return ' &\n                ' + \
-               ', &\n                '.join(forward_arg(param) for param in command.params) + \
+               ', &\n                '.join(forward_arg(param, variant) for param in command.params) + \
                ' &\n            '
     else:
         return ''
 
 
-def format_result(command):
+def format_result(command, variant=None):
     ret_type = command.proto.ret
     parsed_type = get_parsed_type(ret_type)
 
@@ -517,13 +562,12 @@ def format_result(command):
         return 'call c_f_str(int_res, res)'
     elif is_typedef_funptr(parsed_type):
         return 'call c_f_procpointer(' + proc_pointer(command.name) + \
-               '(' + int_arg_list(command) + ')' + ', res)'
+               '(' + int_arg_list(command, variant) + ')' + ', res)'
     else:
-        return 'res = ' + proc_pointer(command.name) + '(' + int_arg_list(command) + ')'
+        return 'res = ' + proc_pointer(command.name) + '(' + int_arg_list(command, variant) + ')'
 
 
-# --- Wrap long text in comments, the standard limits all lines (including
-#     comments) to 132 characters
+# --- Wrap long text in comments under the 132 chars limits
 def comment_wrap(text, width=100, prefix='!    '):
     # Break after spaces and commas, and split words that are still too long
     tokens = []
@@ -541,6 +585,17 @@ def comment_wrap(text, width=100, prefix='!    '):
         lines[-1] += token
 
     return ('\n' + prefix).join(line.rstrip() for line in lines)
+
+
+# --- Fortran names are limited to 63 characters.
+#       Some recently added enumerations with a longer name have to be abandoned.
+#       We print a warning when generating if the spec has any of those.
+def is_valid_name(name):
+    return len(name) <= _F_MAX_NAME_LENGTH
+
+
+def is_valid_enum(enum):
+    return is_valid_name(enum.name)
 
 
 # ---  Type testing functions
@@ -680,9 +735,10 @@ class FortranGenerator(JinjaGenerator):
             opt_null=opt_null,
             proc_pointer=proc_pointer,
 
-            offset_variants=offset_variants,
-            offset_proc_name=offset_proc_name,
+            variants=variants,
+            variant_proc_name=variant_proc_name,
             offset_param_type=offset_param_type,
+            size_param_type=size_param_type,
             offset_pass=offset_pass,
             generic_procedure_list=generic_procedure_list,
 
@@ -696,7 +752,9 @@ class FortranGenerator(JinjaGenerator):
             requiring_int_result=is_requiring_int_result,
             optional=is_optional,
             offset_param=is_offset_param,
-            offset_command=is_offset_command
+            offset_command=is_offset_command,
+            generic_command=is_generic_command,
+            valid_enum=is_valid_enum
         )
 
     @property
@@ -716,9 +774,22 @@ class FortranGenerator(JinjaGenerator):
     def get_template_arguments(self, spec, feature_set, config):
         args = JinjaGenerator.get_template_arguments(self, spec, feature_set, config)
 
+        # GL versions or extensions supporting an API, with the commands
+        # they require
+        def loadable(extensions, api):
+            result = []
+            for extension in extensions:
+                if extension.supports(api):
+                    commands = extension.get_requirements(spec, feature_set=feature_set).commands
+                    if commands:
+                        result.append((extension, commands))
+            return result
+
         args.update(
             version=glad.__version__,
-            aliases=collect_alias_information(feature_set.commands)
+            aliases=collect_alias_information(feature_set.commands),
+            loadable=loadable,
+            command_names=set(command.name for command in feature_set.commands)
         )
 
         return args
@@ -733,8 +804,34 @@ class FortranGenerator(JinjaGenerator):
         self._remove_empty_enums(feature_set)
         self._fix_input_strings(feature_set)
         self._mark_handle_params(feature_set)
+        self._check_name_lengths(feature_set)
 
         return feature_set
+
+    def _check_name_lengths(self, feature_set):
+        for enum in feature_set.enums:
+            if not is_valid_name(enum.name):
+                logging.getLogger('glad_fortran').warning(
+                    'enumeration %s cannot be included: its name is longer than the %d character limit in Fortran',
+                    enum.name, _F_MAX_NAME_LENGTH)
+
+        # Every other generated name must fit, otherwise the module would not compile
+        names = []
+        for command in feature_set.commands:
+            names += [impl_proc_name(command.name), proc_pointer(command.name),
+                      interface_proc_name(command.name)]
+            if is_generic_command(command):
+                names += [variant_proc_name(command.name, v) for v in variants(command)]
+            for param in command.params:
+                names += [arg_identifier(param.name), opt_identifier(param.name),
+                          int_identifier(param.name) + 'str']
+        for extension in list(feature_set.features) + list(feature_set.extensions):
+            names.append('GLAD_' + extension.name)
+
+        too_long = sorted(set(name for name in names if not is_valid_name(name)))
+        if too_long:
+            raise ValueError('Generated Fortran names longer than {} characters: {}'.format(
+                _F_MAX_NAME_LENGTH, ', '.join(too_long)))
 
     def _mark_handle_params(self, feature_set):
         # Mark the pointer parameters that are handles (see _GL_HANDLE_PARAMS)
